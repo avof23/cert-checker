@@ -8,8 +8,10 @@ import os
 import argparse
 import configparser
 import smtplib
+import ssl
 from datetime import datetime as dt
 from datetime import timedelta
+from email.message import EmailMessage
 
 from OpenSSL import crypto
 
@@ -20,22 +22,26 @@ parser.add_argument('-c', '--config', type=str, help='get configuration from fil
 args = parser.parse_args()
 config = configparser.ConfigParser()
 now = dt.now()
-if args.config:
-    config_path = args.config
-else:
-    config_path = '../conf/config.ini'
+config_path = args.config if args.config else "../conf/config.ini"
 
 if os.path.exists(config_path):
-    config.read(config_path)
+    config.read(config_path, encoding="utf-8")
     work_path = config["options"]["path"].split(sep=":")
     days_before_expire = int(config["options"]["days"])
     days_older_cert = int(config["options"]["older_days"])
     cert_extension = config["options"]["cert_ext"]
     alert_type = config["options"]["alert_type"]
-    email_receiver = config["mail"]["email"]
-    smtp_server = config["mail"]["smtp"]
-    port = int(config["mail"]["port"])
-    email_sender = config["mail"]["sender"]
+
+    if "mail" in config:
+        mail_cfg = config["mail"]
+        email_receiver = mail_cfg.get("email").strip()
+        smtp_server = mail_cfg.get("smtp", "").strip()
+        port = mail_cfg.getint("port", fallback=25)
+        email_sender = mail_cfg.get("sender", "").strip()
+        smtp_user = mail_cfg.get("user", "").strip()
+        smtp_password = mail_cfg.get("password", "")
+        smtp_security = mail_cfg.get("security", "starttls").strip().lower()
+        insecure_tls = mail_cfg.getboolean("insecure_tls", fallback=False)
 else:
     work_path = "."
     days_before_expire = 5
@@ -52,7 +58,7 @@ def check_cert(cert_path: str) -> tuple:
     :return: tuple of result validation and Date NotAfter
     """
     # FILETYPE_ASN1
-    with open(cert_path) as fcrt:
+    with open(cert_path, encoding="utf-8") as fcrt:
         cert = crypto.load_certificate(crypto.FILETYPE_PEM, fcrt.read())
 
     notafter = dt.strptime(cert.get_notAfter().decode('ascii'), '%Y%m%d%H%M%SZ')
@@ -63,7 +69,55 @@ def check_cert(cert_path: str) -> tuple:
     return True, notafter
 
 
-def send_email(cert_name: str, date_expiration: dt):
+def _build_message(cert_name: str, date_expiration: dt, recipients: list[str]) -> EmailMessage:
+    alertmsg = (
+        f"The Certificate {cert_name} Not after: {date_expiration},\n"
+        f"left: {date_expiration - now}.\n"
+        f"Pleace generate new certificate for user!"
+    )
+    msg = EmailMessage()
+    msg["From"] = email_sender
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = "Openvpn certificate expiration Alert"
+    msg.set_content(alertmsg)
+    return msg
+
+
+def _deliver_smtp(msg: EmailMessage, recipients: list[str]) -> None:
+    context = (
+        ssl._create_unverified_context()
+        if insecure_tls
+        else ssl.create_default_context()
+    )
+
+    mode = smtp_security
+    if mode == "auto":
+        mode = "tls" if port == 465 else "starttls"
+
+    if mode == "tls":
+        with smtplib.SMTP_SSL(smtp_server, port, timeout=15, context=context) as server:
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg, from_addr=email_sender, to_addrs=recipients)
+    elif mode == "starttls":
+        with smtplib.SMTP(smtp_server, port, timeout=15) as server:
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg, from_addr=email_sender, to_addrs=recipients)
+    elif mode == "plain":
+        with smtplib.SMTP(smtp_server, port, timeout=15) as server:
+            server.ehlo()
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg, from_addr=email_sender, to_addrs=recipients)
+    else:
+        raise ValueError(f"Unsupported mail security mode: {smtp_security}")
+
+
+def send_email(cert_name: str, date_expiration: dt) -> None:
     """
     The function generate notification and send via email or console
     :param cert_name: Certificate file name for notification
@@ -74,10 +128,11 @@ def send_email(cert_name: str, date_expiration: dt):
                f'left: {date_expiration - now}.\n'
                f'Pleace generate new certificate for user!')
     if alert_type == "email":
-        message = (f"Subject: Openvpn certificate expiration Alert\n"
-                   f"{alertmsg}")
-        with smtplib.SMTP(smtp_server, port) as server:
-            server.sendmail(email_sender, email_receiver, message)
+        recipients = [r.strip() for r in email_receiver.split(",") if r.strip()]
+        if not recipients:
+            raise ValueError("No valid recipients in [mail] email")
+        msg = _build_message(cert_name, date_expiration, recipients)
+        _deliver_smtp(msg, recipients)
     else:
         print(alertmsg)
 
