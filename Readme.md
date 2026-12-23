@@ -31,6 +31,10 @@ email=my@domain.com
 smtp=mail.domain.com
 port=25
 sender=checker@domain.com
+smtp_user=smtp_user
+smtp_password=smtp_password
+smtp_security=plain/starttls/tls
+insecure_tls=False
 ```
 #### Parameter description
 
